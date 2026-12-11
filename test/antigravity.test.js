@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { AntigravityCli, readQuota } from "../com.thomasalbin.code-command-center.sdPlugin/bin/adapters/antigravity-cli.js";
+import { AntigravityCli, fetchUsage, readQuota, USAGE_COMMAND } from "../com.thomasalbin.code-command-center.sdPlugin/bin/adapters/antigravity-cli.js";
 import { openApp } from "../com.thomasalbin.code-command-center.sdPlugin/bin/adapters/exec.js";
 import {
   groupLabel,
@@ -16,7 +16,9 @@ import {
   isAntigravityCli,
   parseQuota,
   parseStatus,
+  parseUsageCommand,
   pidOfFile,
+  resolveGroup,
   sessionOf,
 } from "../com.thomasalbin.code-command-center.sdPlugin/bin/core/antigravity.js";
 import { paceOf } from "../com.thomasalbin.code-command-center.sdPlugin/bin/core/pace.js";
@@ -385,6 +387,24 @@ test("with no file to read, no process table is read", async () => {
   });
 });
 
+test("once a CLI process is verified, state changes do not read the process table again", async () => {
+  await withFolder(async ({ folder, cli, alive, tableReads }) => {
+    write(folder, 503, { state: "working", cwd: "/Users/dev/orbit" });
+    assert.equal((await cli.listSessions()).length, 1);
+    assert.equal(tableReads(), 1);
+
+    write(folder, 503, { state: "idle", cwd: "/Users/dev/orbit" });
+    const sessions = await cli.listSessions();
+    assert.equal(sessions[0].status, "idle");
+    assert.equal(sessions[0].host, "com.apple.Terminal");
+    assert.equal(tableReads(), 1, "cached pid verification and host");
+
+    alive.delete(503);
+    assert.deepEqual(await cli.listSessions(), []);
+    assert.equal(tableReads(), 1, "removing a dead process needs no ps");
+  });
+});
+
 // --- the plan's limits ---
 
 const WRITTEN = Date.UTC(2026, 9, 28, 21, 0, 0);
@@ -408,13 +428,84 @@ test("limits that are switched off, or of a window the keys do not know, are lef
         "gemini-daily": { remaining_fraction: 0.5 },
         "-5h": { remaining_fraction: 0.5 },
         "3p-weekly": { remaining_fraction: "half" },
+        "3p-5h": { remaining_fraction: 1, reset_in_seconds: 0, reset_time: "1970-01-01T00:00:00Z" },
         "flash-5h": { remaining_fraction: 1.5, reset_time: "soon" },
       },
     }),
     WRITTEN,
   );
-  assert.deepEqual(reading?.limits, [{ kind: "five_hour:flash", percentUsed: 0, resetsAt: undefined }]);
+  assert.deepEqual(reading?.limits, [
+    { kind: "five_hour:3p", percentUsed: 0, resetsAt: undefined },
+    { kind: "five_hour:flash", percentUsed: 0, resetsAt: undefined },
+  ]);
   for (const text of ["", "[]", '{"quota":[]}', '{"v":1}']) assert.equal(parseQuota(text, WRITTEN), null, text);
+});
+
+test("an epoch reset_time placeholder does not mark an active bucket as reset", () => {
+  const reading = parseQuota(
+    JSON.stringify({
+      quota: {
+        "3p-5h": { remaining_fraction: 1, reset_in_seconds: 0, reset_time: "1970-01-01T00:00:00Z" },
+      },
+    }),
+    WRITTEN,
+  );
+  assert.ok(reading);
+  const view = viewLimit([reading], "five_hour:3p", WRITTEN + 60_000);
+  assert.equal(view.status, "ok");
+  assert.equal(view.status === "ok" && view.resetsAt, undefined);
+});
+
+const AGY_USAGE_JSON = JSON.stringify({
+  conversation_id: "",
+  status: "SUCCESS",
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Gemini Models",
+          description: "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+          buckets: [
+            { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.94, reset_time: "2026-12-18T08:31:53Z" },
+            { id: "gemini-5h", window: "5h", remaining_fraction: 0.77, reset_time: "2026-12-11T13:31:53Z" },
+          ],
+        },
+        {
+          name: "Claude and GPT models",
+          buckets: [
+            { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+            { id: "3p-5h", window: "5h", remaining_fraction: 1 },
+            { id: "missing-5h", window: "5h" },
+          ],
+        },
+      ],
+    },
+  },
+});
+
+test("the output of `agy usage --json` is parsed into the same limits as quota.json", () => {
+  const reading = parseUsageCommand(AGY_USAGE_JSON, WRITTEN);
+  assert.ok(reading);
+  assert.equal(reading.writtenAt, WRITTEN);
+  const byKind = Object.fromEntries(reading.limits.map((limit) => [limit.kind, limit]));
+  assert.deepEqual(Object.keys(byKind).sort(), ["five_hour:3p", "five_hour:gemini", "seven_day:3p", "seven_day:gemini"]);
+  assert.equal(Math.round(byKind["five_hour:gemini"].percentUsed), 23);
+  assert.equal(Math.round(byKind["seven_day:gemini"].percentUsed), 6);
+  assert.equal(byKind["seven_day:gemini"].resetsAt, Date.parse("2026-12-18T08:31:53Z"));
+  assert.equal(byKind["five_hour:3p"].percentUsed, 0);
+  assert.equal(byKind["five_hour:3p"].resetsAt, undefined);
+
+  for (const bad of ["", "{}", '{"status":"ERROR","command":{"data":{"groups":[]}}}', '{"status":"SUCCESS","command":{"data":{"groups":[]}}}']) {
+    assert.equal(parseUsageCommand(bad, WRITTEN), null, bad);
+  }
+});
+
+test("fetchUsage wraps `agy usage --json` as one account reading and rejects on empty output", async () => {
+  const readings = await fetchUsage(async () => AGY_USAGE_JSON, () => WRITTEN);
+  assert.deepEqual([...readings.keys()], [USAGE_COMMAND]);
+  assert.equal(readings.get(USAGE_COMMAND)?.limits.length, 4);
+  await assert.rejects(fetchUsage(async () => '{"status":"ERROR"}', () => WRITTEN));
 });
 
 test("a key shows the limit of the group chosen in its settings, Gemini until one is", () => {
@@ -428,12 +519,28 @@ test("a key shows the limit of the group chosen in its settings, Gemini until on
   );
   const kinds = reading.limits.map((limit) => limit.kind);
   assert.deepEqual(groupsIn(kinds, "seven_day", "gemini"), [
-    { id: "gemini", label: "Gemini" },
-    { id: "3p", label: "3rd party" },
-    { id: "gemini-argon-wtu", label: "Argon" },
+    { id: "gemini", label: "Gemini", reported: true },
+    { id: "3p", label: "3rd party", reported: true },
+    { id: "gemini-argon-wtu", label: "Argon", reported: true },
   ]);
-  assert.deepEqual(groupsIn(kinds, "five_hour", "gemini-argon-wtu").map((group) => group.id), ["gemini", "3p", "gemini-argon-wtu"], "a choice with no reading stays on offer");
+  assert.deepEqual(groupsIn(kinds, "five_hour", "gemini-argon-wtu"), [
+    { id: "gemini", label: "Gemini", reported: true },
+    { id: "3p", label: "3rd party", reported: true },
+    { id: "gemini-argon-wtu", label: "Argon", reported: false },
+  ]);
   assert.equal(groupLabel("flash-lite"), "Flash");
+  assert.equal(groupLabel("gemini-4-neon"), "Neon");
+  assert.equal(groupLabel("gemini-4-neon-wtu"), "Neon");
+  assert.equal(groupLabel("gemini-4-carbon"), "Carbon");
+});
+
+test("a key set to a retired group falls back to Gemini when Gemini is reported", () => {
+  const unified = ["five_hour:gemini", "seven_day:gemini", "five_hour:3p", "seven_day:3p"];
+  assert.equal(resolveGroup(unified, "seven_day", "gemini-argon-wtu"), "gemini");
+  assert.equal(resolveGroup(unified, "seven_day", "3p"), "3p");
+  assert.equal(resolveGroup(unified, "seven_day", "gemini"), "gemini");
+  assert.equal(resolveGroup([], "seven_day", "gemini-argon-wtu"), "gemini-argon-wtu", "without readings yet, keep the chosen group");
+  assert.equal(resolveGroup(["seven_day:gemini", "seven_day:gemini-argon-wtu"], "seven_day", "gemini-argon-wtu"), "gemini-argon-wtu");
 });
 
 test("the limit a key shows is its own group's, with its pace", () => {

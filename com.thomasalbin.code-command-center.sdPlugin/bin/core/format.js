@@ -131,6 +131,10 @@ export function reasonWord(waitingFor) {
  * @property {number} fontSize 0 when there is nothing to draw
  */
 
+/** @type {Map<string, FittedLabel>} bounded cache for repeated renders of the same project labels */
+const FITTED_CACHE = new Map();
+const MAX_FITTED_CACHE = 256;
+
 /**
  * Picks the largest type that shows `text` on a key, on one line when it is
  * short and on two when it has a natural break.
@@ -139,6 +143,19 @@ export function reasonWord(waitingFor) {
  * @returns {FittedLabel}
  */
 export function fitLabel(text) {
+  const cached = FITTED_CACHE.get(text);
+  if (cached !== undefined) return cached;
+  const result = computeFitLabel(text);
+  if (FITTED_CACHE.size >= MAX_FITTED_CACHE) FITTED_CACHE.clear();
+  FITTED_CACHE.set(text, result);
+  return result;
+}
+
+/**
+ * @param {string} text
+ * @returns {FittedLabel}
+ */
+function computeFitLabel(text) {
   const label = tidy(text);
   if (label === "") return { lines: [], fontSize: 0 };
 

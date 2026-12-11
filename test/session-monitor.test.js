@@ -145,3 +145,13 @@ test("a start time in the future is a clock difference, not a reason to hide a s
   await monitor.refreshNow();
   assert.equal(monitor.sessions.length, 1);
 });
+
+test("an unchanged listing does not notify listeners again", async () => {
+  const { monitor, state } = scripted([[session(101, "busy")], [session(101, "busy")], [session(101, "waiting")]]);
+  await monitor.refreshNow();
+  assert.equal(state.changes, 1);
+  await monitor.refreshNow();
+  assert.equal(state.changes, 1, "nothing changed");
+  await monitor.refreshNow();
+  assert.equal(state.changes, 2, "state changed to waiting");
+});

@@ -55,13 +55,13 @@ const bundledNode = (existsSync(runtimes) ? readdirSync(runtimes) : [])
 const node = bundledNode ?? process.execPath;
 
 // The layout the README suggests, with an Antigravity CLI session key and its
-// weekly quota key, set to Gemini 4 Argon, in the free places of the first
-// row. Sent in reverse to show order does not matter.
+// weekly quota key in the free places of the first row. Sent in reverse to
+// show order does not matter.
 const keys = [
   { context: "quota-5h", action: `${PLUGIN}.quota-5h`, row: 0, column: 0 },
   { context: "quota-7d", action: `${PLUGIN}.quota-7d`, row: 0, column: 1 },
   { context: "agy-0", action: `${PLUGIN}.session-antigravity`, row: 0, column: 2 },
-  { context: "agy-7d", action: `${PLUGIN}.antigravity-quota-7d`, row: 0, column: 3, settings: { group: "gemini-argon-wtu" } },
+  { context: "agy-7d", action: `${PLUGIN}.antigravity-quota-7d`, row: 0, column: 3 },
   ...[0, 1, 2].flatMap((column) => [
     { context: `desktop-${column}`, action: `${PLUGIN}.session-desktop`, row: 1, column },
     { context: `vscode-${column}`, action: `${PLUGIN}.session-vscode`, row: 2, column },

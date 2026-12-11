@@ -149,6 +149,25 @@ const GROUPS = new Map([
 ]);
 
 /**
+ * @param {string} id bucket id such as `gemini-5h` or `3p-weekly`
+ * @param {unknown} bucket
+ * @returns {Limit | undefined}
+ */
+function parseBucket(id, bucket) {
+  const match = WINDOWS.find(({ ending }) => id.endsWith(ending) && id.length > ending.length);
+  if (match === undefined || bucket === null || typeof bucket !== "object") return undefined;
+  const { remaining_fraction: left, reset_time: resetTime, disabled } = /** @type {Record<string, unknown>} */ (bucket);
+  if (disabled === true || typeof left !== "number" || !Number.isFinite(left)) return undefined;
+  // The CLI writes `1970-01-01T00:00:00Z` when a bucket has no active reset window yet.
+  const parsed = typeof resetTime === "string" ? Date.parse(resetTime) : NaN;
+  return {
+    kind: `${match.window}:${id.slice(0, -match.ending.length)}`,
+    percentUsed: Math.min(100, Math.max(0, (1 - left) * 100)),
+    resetsAt: Number.isFinite(parsed) && parsed > 0 ? parsed : undefined,
+  };
+}
+
+/**
  * @param {string} text what the bridge wrote into `quota.json`
  * @param {number} writtenAt when it was written, Unix milliseconds
  * @returns {Reading | null} `null` when it is not a file of the bridge
@@ -167,18 +186,49 @@ export function parseQuota(text, writtenAt) {
   /** @type {Limit[]} */
   const limits = [];
   for (const [id, bucket] of Object.entries(quota)) {
-    const match = WINDOWS.find(({ ending }) => id.endsWith(ending) && id.length > ending.length);
-    if (match === undefined || bucket === null || typeof bucket !== "object") continue;
-    const { remaining_fraction: left, reset_time: resetTime, disabled } = /** @type {Record<string, unknown>} */ (bucket);
-    if (disabled === true || typeof left !== "number" || !Number.isFinite(left)) continue;
-    const resetsAt = typeof resetTime === "string" ? Date.parse(resetTime) : NaN;
-    limits.push({
-      kind: `${match.window}:${id.slice(0, -match.ending.length)}`,
-      percentUsed: Math.min(100, Math.max(0, (1 - left) * 100)),
-      resetsAt: Number.isFinite(resetsAt) ? resetsAt : undefined,
-    });
+    const limit = parseBucket(id, bucket);
+    if (limit !== undefined) limits.push(limit);
   }
   return { writtenAt, limits };
+}
+
+/**
+ * Reads the output of `agy usage --json`.
+ *
+ * @param {string} text stdout of `agy usage --json`
+ * @param {number} writtenAt when it was fetched, Unix milliseconds
+ * @returns {Reading | null} `null` when the output carries no limits
+ */
+export function parseUsageCommand(text, writtenAt) {
+  /** @type {unknown} */
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return null;
+  const record = /** @type {Record<string, unknown>} */ (data);
+  if (record.status !== undefined && record.status !== "SUCCESS") return null;
+  const command = record.command !== null && typeof record.command === "object" ? /** @type {Record<string, unknown>} */ (record.command) : undefined;
+  const payload = command?.data !== null && typeof command?.data === "object" ? /** @type {Record<string, unknown>} */ (command.data) : undefined;
+  if (!Array.isArray(payload?.groups)) return null;
+
+  /** @type {Limit[]} */
+  const limits = [];
+  for (const group of payload.groups) {
+    if (group === null || typeof group !== "object") continue;
+    const buckets = /** @type {Record<string, unknown>} */ (group).buckets;
+    if (!Array.isArray(buckets)) continue;
+    for (const bucket of buckets) {
+      if (bucket === null || typeof bucket !== "object") continue;
+      const id = /** @type {Record<string, unknown>} */ (bucket).id;
+      if (typeof id !== "string") continue;
+      const limit = parseBucket(id, bucket);
+      if (limit !== undefined) limits.push(limit);
+    }
+  }
+  return limits.length === 0 ? null : { writtenAt, limits };
 }
 
 /** The group a quota key shows until another is chosen: the models most use. */
@@ -196,31 +246,54 @@ export function groupOf(settings) {
 }
 
 /**
+ * Which group a quota key shows: its chosen group while the CLI reports it in
+ * this window, otherwise the default group (`gemini`) when that is reported, so
+ * a key set to a retired model limit keeps showing the shared Gemini limit.
+ *
+ * @param {Iterable<string>} kinds the kinds of limit known
+ * @param {string} window `five_hour` or `seven_day`
+ * @param {string} chosen the key's stored group
+ * @returns {string}
+ */
+export function resolveGroup(kinds, window, chosen) {
+  if (chosen === DEFAULT_GROUP) return chosen;
+  let hasDefault = false;
+  for (const kind of kinds) {
+    if (kind === `${window}:${chosen}`) return chosen;
+    if (kind === `${window}:${DEFAULT_GROUP}`) hasDefault = true;
+  }
+  return hasDefault ? DEFAULT_GROUP : chosen;
+}
+
+/**
  * The groups a quota key can be set to: those with a limit in its window,
  * and the key's own choice when there is no reading of it yet.
  *
  * @param {Iterable<string>} kinds the kinds of limit known
  * @param {string} window `five_hour` or `seven_day`
  * @param {string} chosen the key's group
- * @returns {Array<{ id: string, label: string }>} the default group first, then by name
+ * @returns {Array<{ id: string, label: string, reported: boolean }>} the default group first, then by name
  */
 export function groupsIn(kinds, window, chosen) {
-  const ids = new Set([chosen]);
-  for (const kind of kinds) if (kind.startsWith(`${window}:`)) ids.add(kind.slice(window.length + 1));
+  /** @type {Set<string>} */
+  const reported = new Set();
+  for (const kind of kinds) if (kind.startsWith(`${window}:`)) reported.add(kind.slice(window.length + 1));
+  const ids = new Set([chosen, ...reported]);
   return [...ids]
-    .map((id) => ({ id, label: groupLabel(id) }))
+    .map((id) => ({ id, label: groupLabel(id), reported: reported.has(id) }))
     .sort((a, b) => Number(b.id === DEFAULT_GROUP) - Number(a.id === DEFAULT_GROUP) || a.label.localeCompare(b.label));
 }
 
 /**
- * @param {string} group as the CLI names it, such as `gemini` or `gemini-argon-wtu`
- * @returns {string} for the corner of a key, such as `Gemini` or `Argon`
+ * @param {string} group as the CLI names it, such as `gemini`, `gemini-argon-wtu` or `gemini-4-neon`
+ * @returns {string} for the corner of a key, such as `Gemini`, `Argon` or `Neon`
  */
 export function groupLabel(group) {
   const known = GROUPS.get(group);
   if (known !== undefined) return known;
-  // A model with a limit of its own, such as `gemini-argon-wtu`, is named after the model.
-  const [first, second] = group.split("-");
-  const word = (first === "gemini" && second !== undefined ? second : first).replace(/[^A-Za-z0-9]/g, "").slice(0, 9);
+  // A model with a limit of its own, such as `gemini-4-neon` or `gemini-argon-wtu`, is named after the model.
+  const parts = group.split("-").filter(Boolean);
+  const name = parts[0] === "gemini" ? (parts.slice(1).find((part) => !/^\d+$/.test(part)) ?? parts[1] ?? parts[0]) : parts[0];
+  const word = (name ?? "").replace(/[^A-Za-z0-9]/g, "").slice(0, 9);
   return word.charAt(0).toUpperCase() + word.slice(1);
 }

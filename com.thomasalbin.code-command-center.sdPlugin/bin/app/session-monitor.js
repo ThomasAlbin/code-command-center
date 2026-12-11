@@ -25,7 +25,8 @@ import { acknowledge, advance, baseState } from "../core/state.js";
  * @property {(onChange: () => void) => { close(): void }} watch signals that sessions may have changed
  * @property {() => number} now
  * @property {(info: SessionInfo, table: Map<number, ProcessEntry>) => Client} [classify] which app a session belongs to; by default judged from its parent processes
- * @property {{ activeMs: number, idleMs: number }} [poll] how often to list when nothing signals a change
+ * @property {{ activeMs?: number, idleMs?: number, emptyMs?: number }} [poll] how often to list when nothing signals a change
+ * @property {boolean} [checkLiveness] whether to check local pid liveness on a timer; defaults to true
  */
 
 /**
@@ -38,11 +39,12 @@ function byParentProcess(info, table) {
 }
 
 const DEBOUNCE_MS = 150;
-// Changes are signalled, so these timers are only a net under a signal that
-// went missing. They are slow on purpose: every listing starts Claude Code,
-// which then looks up its sign-in in the Keychain.
-const ACTIVE_POLL_MS = 30_000;
-const IDLE_POLL_MS = 60_000;
+// Changes are signalled via fs.watch, so these timers are only a safety net
+// under a signal that went missing. Kept slow on purpose: every listing starts
+// Claude Code, which then looks up its sign-in in the Keychain.
+const ACTIVE_POLL_MS = 60_000;
+const IDLE_POLL_MS = 120_000;
+const EMPTY_POLL_MS = 180_000;
 const RECHECK_MS = 1_000;
 const LIVENESS_MS = 5_000;
 /** A session younger than this may be a short-lived helper process. */
@@ -102,8 +104,7 @@ export class SessionMonitor {
     if (this.#running) return;
     this.#running = true;
     this.#watcher = this.#deps.watch(() => this.requestRefresh());
-    this.#liveness = setInterval(() => this.#checkLiveness(), LIVENESS_MS);
-    this.#liveness.unref(); // the link to Stream Deck keeps the process alive, not this
+    this.#syncLiveness();
     this.requestRefresh(0);
   }
 
@@ -114,6 +115,7 @@ export class SessionMonitor {
     clearTimeout(this.#debounce);
     clearTimeout(this.#poll);
     clearInterval(this.#liveness);
+    this.#liveness = undefined;
   }
 
   /**
@@ -124,6 +126,7 @@ export class SessionMonitor {
     if (!this.#running) return;
     clearTimeout(this.#debounce);
     this.#debounce = setTimeout(() => void this.#tick(), delayMs);
+    this.#debounce.unref();
   }
 
   /**
@@ -169,14 +172,16 @@ export class SessionMonitor {
     if (!this.#running) return;
     clearTimeout(this.#poll);
     this.#poll = setTimeout(() => void this.#tick(), this.#nextPollDelay());
+    this.#poll.unref();
   }
 
   /** @returns {number} */
   #nextPollDelay() {
     if (this.#failures > 0) return Math.min(MAX_BACKOFF_MS, 2_000 * 2 ** (this.#failures - 1));
     if (this.#recheck) return RECHECK_MS;
+    const { activeMs = ACTIVE_POLL_MS, idleMs = IDLE_POLL_MS, emptyMs = EMPTY_POLL_MS } = this.#deps.poll ?? {};
+    if (this.#sessions.size === 0) return emptyMs;
     const active = this.sessions.some((session) => session.memo.base === "working" || session.memo.base === "waiting");
-    const { activeMs = ACTIVE_POLL_MS, idleMs = IDLE_POLL_MS } = this.#deps.poll ?? {};
     return active ? activeMs : idleMs;
   }
 
@@ -224,8 +229,29 @@ export class SessionMonitor {
       this.#recheck = true;
     }
 
+    const changed = wasHealthy !== this.healthy || !sameSessions(this.#sessions, next);
     this.#sessions = next;
-    this.#emit();
+    this.#syncLiveness();
+    if (changed) this.#emit();
+  }
+
+  /** Runs the liveness timer only while at least one tracked session has a local pid. */
+  #syncLiveness() {
+    if (!this.#running || this.#deps.checkLiveness === false) return;
+    let hasPid = false;
+    for (const session of this.#sessions.values()) {
+      if (session.info.pid !== undefined) {
+        hasPid = true;
+        break;
+      }
+    }
+    if (hasPid && this.#liveness === undefined) {
+      this.#liveness = setInterval(() => this.#checkLiveness(), LIVENESS_MS);
+      this.#liveness.unref(); // the link to Stream Deck keeps the process alive, not this
+    } else if (!hasPid && this.#liveness !== undefined) {
+      clearInterval(this.#liveness);
+      this.#liveness = undefined;
+    }
   }
 
   #checkLiveness() {
@@ -240,4 +266,34 @@ export class SessionMonitor {
   #emit() {
     for (const listener of this.#listeners) listener();
   }
+}
+
+/**
+ * @param {Map<string, TrackedSession>} a
+ * @param {Map<string, TrackedSession>} b
+ * @returns {boolean}
+ */
+function sameSessions(a, b) {
+  if (a.size !== b.size) return false;
+  for (const [key, left] of a) {
+    const right = b.get(key);
+    if (right === undefined) return false;
+    if (left.client !== right.client || left.memo !== right.memo || left.missed !== right.missed) return false;
+    const li = left.info;
+    const ri = right.info;
+    if (
+      li.pid !== ri.pid ||
+      li.cwd !== ri.cwd ||
+      li.name !== ri.name ||
+      li.kind !== ri.kind ||
+      li.sessionId !== ri.sessionId ||
+      li.waitingFor !== ri.waitingFor ||
+      li.host !== ri.host ||
+      li.container?.id !== ri.container?.id ||
+      li.container?.localFolder !== ri.container?.localFolder
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

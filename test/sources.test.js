@@ -145,6 +145,10 @@ test("where the folder's name is no user of the container, the container's own u
   const containers = new DevContainers(() => NOW, docker);
   assert.equal((await containers.listSessions()).length, 1);
   assert.deepEqual(docker.askedAs, ["vscode", undefined]);
+
+  docker.askedAs.length = 0;
+  assert.equal((await containers.listSessions()).length, 1);
+  assert.deepEqual(docker.askedAs, [undefined], "the working user is remembered so future polls skip the failing call");
 });
 
 test("a reading is read as the user the listing was answered as", async () => {
@@ -169,13 +173,29 @@ test("a reading is read as the user the listing was answered as", async () => {
   assert.deepEqual(fallback.readAs, [undefined]);
 });
 
-test("without Docker there are simply no container sessions", async () => {
+test("without Docker there are simply no container sessions, and rescanning backs off", async () => {
   const docker = fakeDocker();
+  let psAttempts = 0;
   docker.devContainers = async () => {
+    psAttempts += 1;
     throw new Error("docker is not installed");
   };
-  const containers = new DevContainers(() => NOW, docker);
+  let now = NOW;
+  const containers = new DevContainers(() => now, docker);
   assert.deepEqual(await containers.listSessions(), []);
+  assert.equal(psAttempts, 1);
+
+  now += 15_000;
+  assert.deepEqual(await containers.listSessions(), []);
+  assert.equal(psAttempts, 1, "backed off to 20s after the first failure");
+
+  now += 10_000;
+  assert.deepEqual(await containers.listSessions(), []);
+  assert.equal(psAttempts, 2, "retried once the 20s backoff elapsed");
+
+  containers.resetBackoff();
+  assert.deepEqual(await containers.listSessions(), []);
+  assert.equal(psAttempts, 3, "resetBackoff allows an immediate scan");
 });
 
 // --- usage reported inside Dev Containers ---
@@ -508,6 +528,70 @@ test("a failed fetch keeps what was fetched before", async () => {
   await usage.fetchElsewhere();
   const view = usage.view("five_hour");
   assert.equal(view.status === "ok" && view.percent, 55);
+  usage.release();
+});
+
+test("kinds reflects the newest non-expired reading so retired groups drop off", async () => {
+  const older = /** @type {Reading} */ (
+    parseReading(
+      JSON.stringify({
+        writtenAt: NOW - 60_000,
+        limits: [
+          { kind: "seven_day:gemini", percentUsed: 10 },
+          { kind: "seven_day:gemini-argon-wtu", percentUsed: 20 },
+        ],
+      }),
+    )
+  );
+  const newer = /** @type {Reading} */ (
+    parseReading(
+      JSON.stringify({
+        writtenAt: NOW - 1_000,
+        limits: [
+          { kind: "seven_day:gemini", percentUsed: 12 },
+          { kind: "seven_day:3p", percentUsed: 0 },
+        ],
+      }),
+    )
+  );
+  const usage = new UsageMonitor({
+    read: () => new Map([["quota.json", older]]),
+    watch: () => ({ close() {} }),
+    prepare: () => {},
+    now: () => NOW,
+    readElsewhere: async () => new Map([["agy-usage", newer]]),
+  });
+  usage.acquire();
+  await usage.fetchElsewhere();
+  assert.deepEqual([...usage.kinds()].sort(), ["seven_day:3p", "seven_day:gemini"]);
+  usage.release();
+});
+
+test("skipElsewhereIfLocalFreshMs avoids polling elsewhere while a local reading is fresh", async () => {
+  let fetches = 0;
+  let now = NOW;
+  const usage = new UsageMonitor({
+    read: () => new Map([["quota.json", fiveHour(25, NOW - 10_000)]]),
+    watch: () => ({ close() {} }),
+    prepare: () => {},
+    now: () => now,
+    readElsewhere: async () => {
+      fetches += 1;
+      return new Map([["agy-usage", fiveHour(26, now)]]);
+    },
+    elsewhereMs: 120_000,
+    skipElsewhereIfLocalFreshMs: 120_000,
+  });
+  usage.acquire();
+  await usage.fetchElsewhere();
+  assert.equal(fetches, 0, "local reading is only 10s old");
+
+  await usage.fetchElsewhere({ force: true });
+  assert.equal(fetches, 1, "forced fetch runs immediately");
+
+  now += 130_000;
+  await usage.fetchElsewhere();
+  assert.equal(fetches, 2, "runs automatically once local reading ages out");
   usage.release();
 });
 
