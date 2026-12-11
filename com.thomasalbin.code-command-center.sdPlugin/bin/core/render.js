@@ -1,5 +1,6 @@
 // @ts-check
 import { escapeXml, fitLabel, KEY_SIZE, LINE_WIDTH, SMALLEST, textWidth } from "./format.js";
+import { SHIMMER_MS } from "./gen-z.js";
 import { LOGOS } from "./logos.js";
 
 /** @typedef {import("./format.js").FittedLabel} FittedLabel */
@@ -258,17 +259,90 @@ const PITCH = 187;
 const DRIFT = (SHEEN.angle * Math.PI) / 180;
 /** The direction of the drift, as a step along each axis. */
 const [DX, DY] = [Math.cos(DRIFT), Math.sin(DRIFT)];
+const KEY_SPAN = KEY_SIZE * (DX + DY);
+const SOLO_DECK = { start: 0, reach: KEY_SPAN };
+
+/** Precomputed gradient stops for each shimmer palette, avoiding per-frame allocations. */
+const SHEEN_STOPS = new Map(
+  Object.values(SHEEN.looks).map((look) => {
+    const count = 4 * look.colours.length;
+    const stops = Array.from(
+      { length: count + 1 },
+      (_, index) => `<stop offset="${round(index / count, 4)}" stop-color="${look.colours[index % look.colours.length]}" stop-opacity="${look.opacity}"/>`,
+    ).join("");
+    return [look, stops];
+  }),
+);
+
+/** Precomputed geometry for the 13 swaying grass blades. */
+const GRASS_BLADES = Array.from({ length: GRASS.blades }, (_, index) => {
+  const x = (KEY_SIZE / GRASS.blades) * (index + 0.5);
+  const height = 15 + ((index * 5) % 4) * 3;
+  return {
+    x,
+    left: round(x - GRASS.root),
+    right: round(x + GRASS.root),
+    ctrlLeft: round(x - 1),
+    ctrlRight: round(x + 1),
+    middle: round(KEY_SIZE - height / 2),
+    top: KEY_SIZE - height,
+    colour: GRASS.colours[index % GRASS.colours.length],
+    offset: index * 0.09,
+  };
+});
+
+/** Precomputed geometry for the 16 confetti pieces. */
+const CONFETTI_PIECES = Array.from({ length: BURST.pieces }, (_, index) => {
+  const angle = (index / BURST.pieces) * 2 * Math.PI + (index % 3) * 0.35;
+  return {
+    cos: Math.cos(angle),
+    sin: Math.sin(angle),
+    reach: BURST.reach * (0.55 + 0.45 * (((index * 7) % 5) / 4)),
+    dir: index % 2 === 0 ? 1 : -1,
+    angleOffset: index * 40,
+    colour: BURST.colours[index % BURST.colours.length],
+  };
+});
 
 /**
  * A key on its own, as in a multi-action, is a deck of one.
  * @param {DeckPlace} [place]
  * @returns {{ start: number, reach: number }} how far along the drift the key's corner lies, and how far the deck reaches
  */
-function onDeck(place = { column: 0, row: 0, columns: 1, rows: 1 }) {
+function onDeck(place) {
+  if (place === undefined) return SOLO_DECK;
   return {
     start: place.column * PITCH * DX + place.row * PITCH * DY,
     reach: ((place.columns - 1) * PITCH + KEY_SIZE) * DX + ((place.rows - 1) * PITCH + KEY_SIZE) * DY,
   };
+}
+
+/**
+ * How long until the next frame when a key only animates while the glint
+ * crosses it (such as a quota key's bar). Returns the regular frame beat while
+ * the glint is on the key, and sleeps directly to the glint's next arrival when
+ * it is elsewhere on the deck.
+ *
+ * @param {number} now Unix milliseconds
+ * @param {number} frameMs animation frame interval
+ * @param {DeckPlace} [place]
+ * @returns {number} milliseconds until the next redraw
+ */
+export function nextGlintDelay(now, frameMs, place) {
+  const beat = frameMs - (now % frameMs) + 10;
+  if (place === undefined) return beat;
+  const { glint } = SHEEN;
+  const { start, reach } = onDeck(place);
+  const total = reach + 2 * glint;
+  const phase = (now % SHIMMER_MS) / SHIMMER_MS;
+  const enter = start / total;
+  const exit = (start + KEY_SPAN + 2 * glint) / total;
+  if (phase >= enter && phase <= exit) return beat;
+  const delta = phase < enter ? enter - phase : 1 - phase + enter;
+  const untilEnter = Math.floor(delta * SHIMMER_MS);
+  if (untilEnter <= frameMs) return beat;
+  const aligned = Math.floor((now + untilEnter) / frameMs) * frameMs + 10;
+  return Math.max(beat, aligned - now);
 }
 
 /**
@@ -291,7 +365,7 @@ function glintOn(phase, place) {
   const { glint } = SHEEN;
   const { start, reach } = onDeck(place);
   const centre = -glint + phase * (reach + 2 * glint) - start;
-  return centre < -glint || centre > KEY_SIZE * (DX + DY) + glint ? undefined : centre;
+  return centre < -glint || centre > KEY_SPAN + glint ? undefined : centre;
 }
 
 /**
@@ -315,22 +389,18 @@ function glintGradient(id, centre, opacity) {
  * @param {DeckPlace} [place] where the key sits on its deck
  * @returns {string} SVG, to lie over the key's colour
  */
-function sheen(phase, { colours, opacity, glintOpacity }, place) {
+function sheen(phase, look, place) {
   const { period } = SHEEN;
   // The bands lie where they would on one sheet across the deck. Four periods
   // cover the key wherever they are; one period on, the pattern is the same again.
   const first = ((((phase * period - onDeck(place).start) % period) + period) % period) - period;
-  const count = 4 * colours.length;
-  const stops = Array.from(
-    { length: count + 1 },
-    (_, index) => `<stop offset="${round(index / count, 4)}" stop-color="${colours[index % colours.length]}" stop-opacity="${opacity}"/>`,
-  ).join("");
+  const stops = SHEEN_STOPS.get(look) ?? "";
   let defs = `<linearGradient id="sheen" gradientUnits="userSpaceOnUse" ${along(first, first + 4 * period)}>${stops}</linearGradient>`;
   let body = `<rect width="${KEY_SIZE}" height="${KEY_SIZE}" fill="url(#sheen)"/>`;
 
   const centre = glintOn(phase, place);
   if (centre !== undefined) {
-    defs += glintGradient("glint", centre, glintOpacity);
+    defs += glintGradient("glint", centre, look.glintOpacity);
     body += `<rect width="${KEY_SIZE}" height="${KEY_SIZE}" fill="url(#glint)"/>`;
   }
   return `<defs>${defs}</defs>${body}`;
@@ -361,19 +431,15 @@ function barShine(filled, phase, place) {
  * @returns {string} SVG
  */
 function blades(phase) {
-  const { blades: count, root, colours } = GRASS;
-  const gap = KEY_SIZE / count;
-  return Array.from({ length: count }, (_, index) => {
-    const x = gap * (index + 0.5);
-    const height = 15 + ((index * 5) % 4) * 3;
-    const tip = x + GRASS.sway * Math.sin(2 * Math.PI * (phase + index * 0.09));
-    const middle = KEY_SIZE - height / 2;
-    return (
-      `<path fill="${colours[index % colours.length]}" d="M ${round(x - root)} ${KEY_SIZE} ` +
-      `Q ${round(x - 1)} ${round(middle)} ${round(tip)} ${KEY_SIZE - height} ` +
-      `Q ${round(x + 1)} ${round(middle)} ${round(x + root)} ${KEY_SIZE} Z"/>`
-    );
-  }).join("");
+  let out = "";
+  for (const blade of GRASS_BLADES) {
+    const tip = blade.x + GRASS.sway * Math.sin(2 * Math.PI * (phase + blade.offset));
+    out +=
+      `<path fill="${blade.colour}" d="M ${blade.left} ${KEY_SIZE} ` +
+      `Q ${blade.ctrlLeft} ${blade.middle} ${round(tip)} ${blade.top} ` +
+      `Q ${blade.ctrlRight} ${blade.middle} ${blade.right} ${KEY_SIZE} Z"/>`;
+  }
+  return out;
 }
 
 /**
@@ -395,22 +461,21 @@ function spreadingRing(progress) {
  * @returns {string} SVG
  */
 function confetti(progress) {
-  const { pieces, colours } = BURST;
   const out = easeOut(progress);
-  const opacity = round(1 - progress * progress, 2);
-  return Array.from({ length: pieces }, (_, index) => {
-    // Spread around the logo, with some pieces flying farther than others.
-    const angle = (index / pieces) * 2 * Math.PI + (index % 3) * 0.35;
-    const reach = BURST.reach * (0.55 + 0.45 * (((index * 7) % 5) / 4));
-    const distance = BURST.start + reach * out;
-    const x = LOGO.cx + Math.cos(angle) * distance;
-    const y = LOGO.cy + Math.sin(angle) * distance + BURST.fall * progress * progress;
-    const turn = ((index % 2 === 0 ? 1 : -1) * 360 * progress + index * 40) % 360;
-    return (
-      `<rect x="-4" y="-2" width="8" height="4" rx="1" fill="${colours[index % colours.length]}" fill-opacity="${opacity}" ` +
-      `transform="translate(${round(x)} ${round(y)}) rotate(${round(turn)})"/>`
-    );
-  }).join("");
+  const progressSq = progress * progress;
+  const opacity = round(1 - progressSq, 2);
+  const drop = BURST.fall * progressSq;
+  let outSvg = "";
+  for (const piece of CONFETTI_PIECES) {
+    const distance = BURST.start + piece.reach * out;
+    const x = LOGO.cx + piece.cos * distance;
+    const y = LOGO.cy + piece.sin * distance + drop;
+    const turn = (piece.dir * 360 * progress + piece.angleOffset) % 360;
+    outSvg +=
+      `<rect x="-4" y="-2" width="8" height="4" rx="1" fill="${piece.colour}" fill-opacity="${opacity}" ` +
+      `transform="translate(${round(x)} ${round(y)}) rotate(${round(turn)})"/>`;
+  }
+  return outSvg;
 }
 
 /**

@@ -12,6 +12,7 @@ import {
 } from "../com.thomasalbin.code-command-center.sdPlugin/bin/core/format.js";
 import { LOGOS } from "../com.thomasalbin.code-command-center.sdPlugin/bin/core/logos.js";
 import {
+  nextGlintDelay,
   renderEmptyKey,
   renderPinnedEmptyKey,
   renderSessionKey,
@@ -298,4 +299,11 @@ test("images are sent as SVG data URIs", () => {
   const uri = svgToDataUri(renderEmptyKey("Claude", "desktop"));
   assert.ok(uri.startsWith("data:image/svg+xml,%3Csvg"));
   assert.equal(decodeURIComponent(uri.slice("data:image/svg+xml,".length)), renderEmptyKey("Claude", "desktop"));
+});
+
+test("nextGlintDelay sleeps across the deck while the glint is off a key", () => {
+  const topLeft = { column: 0, row: 0, columns: 5, rows: 3 };
+  assert.ok(nextGlintDelay(200, 100, topLeft) <= 110, "animates at 10 fps while the glint crosses the key");
+  assert.ok(nextGlintDelay(5_000, 100, topLeft) > 4_000, "sleeps directly to the next cycle while the glint is elsewhere");
+  assert.ok(nextGlintDelay(5_000, 100, undefined) <= 110, "a solo key always animates");
 });

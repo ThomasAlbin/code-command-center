@@ -114,7 +114,7 @@
     {
       "UUID": "com.thomasalbin.code-command-center.antigravity-quota-5h",
       "Name": "Antigravity Quota 5h",
-      "Tooltip": "Shows how much of a 5-hour limit of the Antigravity CLI is used, for the group of models chosen in its settings. Press to see the time it resets.",
+      "Tooltip": "Shows how much of a 5-hour Antigravity limit is used, for the group of models chosen in its settings. Press to see the time it resets.",
       "Icon": "imgs/actions/quota/icon",
       "PropertyInspectorPath": "ui/quota.html",
       "Controllers": [
@@ -131,7 +131,7 @@
     {
       "UUID": "com.thomasalbin.code-command-center.antigravity-quota-7d",
       "Name": "Antigravity Quota 7d",
-      "Tooltip": "Shows how much of a weekly limit of the Antigravity CLI is used, for the group of models chosen in its settings, such as Gemini or Argon. Press to see the time it resets.",
+      "Tooltip": "Shows how much of a weekly Antigravity limit is used, for the group of models chosen in its settings, such as Gemini or 3rd party. Press to see the time it resets.",
       "Icon": "imgs/actions/quota/icon",
       "PropertyInspectorPath": "ui/quota.html",
       "Controllers": [

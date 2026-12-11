@@ -10,6 +10,8 @@ import { dockerClaudeAgentsJson, dockerDevContainers, dockerProcesses, dockerRea
 
 /** How long the list of containers, and "no Claude Code in this one", is trusted. */
 const RESCAN_MS = 10_000;
+/** Backoff cap when Docker is not installed or not running. */
+const MAX_DOCKER_BACKOFF_MS = 60_000;
 /** A listing this fresh is used again for reading usage, instead of asking every container twice. */
 const LISTING_FRESH_MS = 5_000;
 /** A session that had no reading is asked again only after this long: most containers have no mod. */
@@ -41,8 +43,9 @@ export class DevContainers {
   /** @type {ContainerRef[]} */
   #containers = [];
   #scannedAt = -Infinity;
+  #dockerFailures = 0;
   /**
-   * @type {Map<string, { binary: string | undefined, user: string | undefined, checkedAt: number }>}
+   * @type {Map<string, { binary: string | undefined, user: string | undefined, userResolved: boolean, checkedAt: number }>}
    * container id → Claude Code in it, and the user it last answered as
    */
   #binaries = new Map();
@@ -60,20 +63,32 @@ export class DevContainers {
     this.#docker = docker;
   }
 
+  /** Lets the next scan run right away, e.g. after wake or an app launch. */
+  resetBackoff() {
+    this.#dockerFailures = 0;
+    this.#scannedAt = -Infinity;
+  }
+
   /**
    * @returns {Promise<SessionInfo[]>} empty when Docker is not installed or not running
    */
   async listSessions() {
     const now = this.#now();
-    if (now - this.#scannedAt >= RESCAN_MS) {
+    if (now - this.#scannedAt >= this.#rescanInterval()) {
       this.#scannedAt = now;
       try {
         this.#containers = parseDevContainers(await this.#docker.devContainers());
+        this.#dockerFailures = 0;
       } catch {
         this.#containers = [];
+        this.#dockerFailures = Math.min(4, this.#dockerFailures + 1);
       }
       const running = new Set(this.#containers.map((container) => container.id));
       for (const id of this.#binaries.keys()) if (!running.has(id)) this.#binaries.delete(id);
+    }
+    if (this.#containers.length === 0) {
+      this.#listed = { at: now, sessions: [] };
+      return [];
     }
     const lists = await Promise.all(this.#containers.map((container) => this.#sessionsIn(container, now)));
     this.#listed = { at: now, sessions: lists.flat() };
@@ -88,7 +103,14 @@ export class DevContainers {
    */
   async readReadings() {
     const now = this.#now();
-    const sessions = now - this.#listed.at < LISTING_FRESH_MS ? this.#listed.sessions : await this.listSessions();
+    const sessions =
+      now - this.#listed.at < LISTING_FRESH_MS || (this.#containers.length === 0 && now - this.#scannedAt < this.#rescanInterval())
+        ? this.#listed.sessions
+        : await this.listSessions();
+    if (sessions.length === 0) {
+      this.#withoutReading.clear();
+      return new Map();
+    }
     /** @type {Map<string, Reading>} */
     const readings = new Map();
     /** @type {Set<string>} */
@@ -119,6 +141,12 @@ export class DevContainers {
     return readings;
   }
 
+  /** @returns {number} */
+  #rescanInterval() {
+    if (this.#dockerFailures === 0) return RESCAN_MS;
+    return Math.min(MAX_DOCKER_BACKOFF_MS, RESCAN_MS * 2 ** this.#dockerFailures);
+  }
+
   /**
    * @param {ContainerRef} container
    * @param {number} now
@@ -127,19 +155,27 @@ export class DevContainers {
   async #sessionsIn(container, now) {
     let known = this.#binaries.get(container.id);
     if (known === undefined || (known.binary === undefined && now - known.checkedAt >= RESCAN_MS)) {
-      known = { binary: await this.#findBinary(container.id), user: undefined, checkedAt: now };
+      known = { binary: await this.#findBinary(container.id), user: undefined, userResolved: false, checkedAt: now };
       this.#binaries.set(container.id, known);
     }
     if (known.binary === undefined) return [];
     // Claude Code keeps each user's sessions apart, and VS Code often runs as
-    // another user than the container's own. So it is asked as the user whose
-    // home folder holds it, and as the container's own user only if that fails.
+    // another user than the container's own. Once a user works, try it first so
+    // containers without that user do not fail a `docker exec` on every poll.
     const owner = userOf(known.binary);
-    for (const user of owner === undefined ? [undefined] : [owner, undefined]) {
+    const candidates = known.userResolved
+      ? owner === undefined || known.user === owner
+        ? [known.user]
+        : [known.user, owner]
+      : owner === undefined
+        ? [undefined]
+        : [owner, undefined];
+    for (const user of candidates) {
       try {
         const sessions = parseAgents(await this.#docker.claudeAgentsJson(container.id, known.binary, user));
         if (sessions !== null) {
           known.user = user;
+          known.userResolved = true;
           return sessions.map((session) => ({ ...session, container }));
         }
       } catch {

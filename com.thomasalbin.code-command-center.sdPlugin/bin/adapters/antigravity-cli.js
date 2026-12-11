@@ -1,7 +1,8 @@
 // @ts-check
 import { lstatSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import { hostOf, isAntigravityCli, parseQuota, parseStatus, pidOfFile, sessionOf } from "../core/antigravity.js";
+import { hostOf, isAntigravityCli, parseQuota, parseStatus, parseUsageCommand, pidOfFile, sessionOf } from "../core/antigravity.js";
+import { antigravityUsageJson } from "./exec.js";
 
 /** @typedef {import("../core/antigravity.js").AgyStatus} AgyStatus */
 /** @typedef {import("../core/parse-agents.js").SessionInfo} SessionInfo */
@@ -10,9 +11,13 @@ import { hostOf, isAntigravityCli, parseQuota, parseStatus, pidOfFile, sessionOf
 
 /** The file the bridge keeps the plan's limits in. */
 export const QUOTA_FILE = "quota.json";
+/** The key under which `agy usage --json` readings sit in UsageMonitor. */
+export const USAGE_COMMAND = "agy-usage";
 
 /** A file of the bridge is a few dozen bytes; anything much larger is not one. */
 const MAX_BYTES = 64 * 1024;
+/** Re-confirm a verified CLI process in `ps` this often, in case a pid was recycled. */
+const REVERIFY_MS = 5 * 60_000;
 
 /**
  * The sessions of the Antigravity CLI on this Mac, as the bridge in
@@ -23,16 +28,21 @@ export class AntigravityCli {
   #directory;
   #readProcessTable;
   #isAlive;
+  #now;
+  /** @type {Map<number, { host: string | undefined, verifiedAt: number }>} alive pids already confirmed in `ps` */
+  #verified = new Map();
 
   /**
    * @param {string} directory where the bridge writes
    * @param {() => Promise<Map<number, ProcessEntry>>} readProcessTable
    * @param {(pid: number) => boolean} isAlive
+   * @param {() => number} [now]
    */
-  constructor(directory, readProcessTable, isAlive) {
+  constructor(directory, readProcessTable, isAlive, now = Date.now) {
     this.#directory = directory;
     this.#readProcessTable = readProcessTable;
     this.#isAlive = isAlive;
+    this.#now = now;
   }
 
   /**
@@ -40,20 +50,45 @@ export class AntigravityCli {
    */
   async listSessions() {
     const found = this.#read();
+    for (const pid of this.#verified.keys()) if (!found.has(pid)) this.#verified.delete(pid);
     if (found.size === 0) return [];
-    // One look at the processes: is each one still the CLI, and in which app's terminal does it run?
-    const table = await this.#readProcessTable();
+
+    const now = this.#now();
+    /** @type {Array<[number, AgyStatus | null]>} */
+    const alive = [];
+    let needsTable = false;
+    for (const [pid, status] of found) {
+      if (!this.#isAlive(pid)) {
+        this.#verified.delete(pid);
+        this.#remove(pid);
+        continue;
+      }
+      alive.push([pid, status]);
+      const cached = this.#verified.get(pid);
+      if (cached === undefined || now - cached.verifiedAt >= REVERIFY_MS) needsTable = true;
+    }
+    if (alive.length === 0) return [];
+
+    // Only read `ps` when a new or stale pid needs to be confirmed and its terminal app found.
+    const table = needsTable ? await this.#readProcessTable() : undefined;
     /** @type {SessionInfo[]} */
     const sessions = [];
-    for (const [pid, status] of found) {
-      const entry = table.get(pid);
-      // A process id is used again once its process has ended. Without a table there is no telling, so the file stays.
-      const ended = !this.#isAlive(pid) || (table.size > 0 && (entry === undefined || !isAntigravityCli(entry.comm)));
-      if (ended) {
-        this.#remove(pid);
-      } else if (status !== null) {
-        sessions.push(sessionOf(pid, status, hostOf(pid, table)));
+    for (const [pid, status] of alive) {
+      let cached = this.#verified.get(pid);
+      if (table !== undefined && (cached === undefined || now - cached.verifiedAt >= REVERIFY_MS)) {
+        if (table.size > 0) {
+          const entry = table.get(pid);
+          // A process id is used again once its process has ended. Without a table there is no telling, so the file stays.
+          if (entry === undefined || !isAntigravityCli(entry.comm)) {
+            this.#verified.delete(pid);
+            this.#remove(pid);
+            continue;
+          }
+          cached = { host: hostOf(pid, table), verifiedAt: now };
+          this.#verified.set(pid, cached);
+        }
       }
+      if (status !== null) sessions.push(sessionOf(pid, status, cached?.host));
     }
     return sessions;
   }
@@ -111,4 +146,19 @@ export function readQuota(directory) {
   } catch {
     return new Map();
   }
+}
+
+/**
+ * Asks the Antigravity CLI for the account's current plan limits, so the quota
+ * keys stay current even when using the Antigravity desktop app with no CLI
+ * session running.
+ *
+ * @param {() => Promise<string>} [run]
+ * @param {() => number} [now]
+ * @returns {Promise<Map<string, Reading>>}
+ */
+export async function fetchUsage(run = antigravityUsageJson, now = Date.now) {
+  const reading = parseUsageCommand(await run(), now());
+  if (reading === null) throw new Error("no quota limits in agy usage output");
+  return new Map([[USAGE_COMMAND, reading]]);
 }

@@ -202,3 +202,128 @@ test("the panel loads nothing from the network", () => {
   assert.ok(!/https?:\/\//.test(SCRIPT.replace(/\/\/.*$/gm, "")), "no remote address in the script");
   assert.ok(SCRIPT.includes("ws://127.0.0.1:"), "its one connection is the local one Stream Deck provides");
 });
+
+const QUOTA_SCRIPT = readFileSync(
+  new URL("../com.thomasalbin.code-command-center.sdPlugin/ui/quota.js", import.meta.url),
+  "utf8",
+);
+
+/**
+ * Runs the Antigravity quota settings panel against a minimal DOM/WebSocket stand-in.
+ * @param {object} settings
+ */
+function openQuotaPanel(settings) {
+  /** @type {Array<{ value: string, textContent: string, title: string }>} */
+  let options = [];
+  /** @type {Record<string, () => void>} */
+  const selectListeners = {};
+  const select = {
+    value: "",
+    get options() {
+      return options;
+    },
+    replaceChildren() {
+      options = [];
+    },
+    /** @param {{ value: string, textContent: string, title: string }} option */
+    append(option) {
+      options.push(option);
+    },
+    /**
+     * @param {string} type
+     * @param {() => void} listener
+     */
+    addEventListener(type, listener) {
+      selectListeners[type] = listener;
+    },
+  };
+  /** @type {object[]} */
+  const sent = [];
+  /** @type {Record<string, (event: { data: string }) => void>} */
+  const socketListeners = {};
+  class FakeSocket {
+    static OPEN = 1;
+    readyState = 1;
+    /** @param {string} url */
+    constructor(url) {
+      this.url = url;
+    }
+    /**
+     * @param {string} type
+     * @param {(event: { data: string }) => void} listener
+     */
+    addEventListener(type, listener) {
+      socketListeners[type] = listener;
+    }
+    /** @param {string} text */
+    send(text) {
+      sent.push(JSON.parse(text));
+    }
+  }
+  const window = {};
+  const context = vm.createContext({
+    window,
+    document: {
+      /** @param {string} id */
+      getElementById: (id) => (id === "group" ? select : null),
+      createElement: () => ({ value: "", textContent: "", title: "" }),
+    },
+    WebSocket: FakeSocket,
+  });
+  vm.runInContext(QUOTA_SCRIPT, context);
+
+  const actionInfo = { action: "com.thomasalbin.code-command-center.antigravity-quota-7d", context: "KEY", payload: { settings } };
+  /** @type {any} */ (window).connectElgatoStreamDeckSocket("28196", "PANEL", "registerPropertyInspector", "{}", JSON.stringify(actionInfo));
+  socketListeners.open({ data: "" });
+
+  return {
+    select,
+    sent,
+    /** @param {object} message */
+    receive: (message) => socketListeners.message({ data: JSON.stringify(message) }),
+    /** @param {string} value */
+    choose(value) {
+      select.value = value;
+      selectListeners.change();
+    },
+    labels: () => options.map((option) => option.textContent),
+  };
+}
+
+test("the quota panel marks a retired group as not reported once readings exist", () => {
+  const panel = openQuotaPanel({ group: "gemini-argon-wtu" });
+  panel.receive({
+    event: "sendToPropertyInspector",
+    payload: {
+      group: "gemini-argon-wtu",
+      groups: [
+        { id: "gemini", label: "Gemini", reported: true },
+        { id: "3p", label: "3rd party", reported: true },
+        { id: "gemini-argon-wtu", label: "Argon", reported: false },
+      ],
+    },
+  });
+  assert.deepEqual(panel.labels(), ["Gemini", "3rd party", "Argon (not reported)"]);
+  assert.equal(panel.select.value, "gemini-argon-wtu");
+
+  panel.sent.length = 0;
+  panel.choose("gemini");
+  assert.deepEqual(panel.sent, [{ event: "setSettings", context: "PANEL", payload: { group: "gemini" } }]);
+});
+
+test("before any reading arrives, the quota panel does not mark the default group as not reported", () => {
+  const panel = openQuotaPanel({});
+  panel.receive({
+    event: "sendToPropertyInspector",
+    payload: { group: "gemini", groups: [{ id: "gemini", label: "Gemini", reported: false }] },
+  });
+  assert.deepEqual(panel.labels(), ["Gemini"]);
+  assert.equal(panel.select.value, "gemini");
+});
+
+test("the quota panel loads nothing from the network", () => {
+  const html = readFileSync(new URL("../com.thomasalbin.code-command-center.sdPlugin/ui/quota.html", import.meta.url), "utf8");
+  assert.ok(!/https?:\/\//.test(html), "no remote address in the page");
+  assert.ok(!/https?:\/\//.test(QUOTA_SCRIPT.replace(/\/\/.*$/gm, "")), "no remote address in the script");
+  assert.ok(QUOTA_SCRIPT.includes("ws://127.0.0.1:"), "its one connection is the local one Stream Deck provides");
+});

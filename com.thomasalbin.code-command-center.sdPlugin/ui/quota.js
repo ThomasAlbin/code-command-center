@@ -49,12 +49,16 @@ select.addEventListener("change", () => {
 });
 
 /**
- * @param {Array<{ id: string, label: string }>} groups
+ * @param {Array<{ id: string, label: string, reported?: boolean }>} groups
  */
 function showChoices(groups) {
   select.replaceChildren();
+  const hasReported = groups.some((choice) => choice?.reported === true);
   for (const choice of groups) {
-    if (typeof choice?.id === "string" && typeof choice.label === "string") addOption(choice.id, choice.label);
+    if (typeof choice?.id === "string" && typeof choice.label === "string") {
+      const label = hasReported && choice.reported === false ? `${choice.label} (not reported)` : choice.label;
+      addOption(choice.id, label);
+    }
   }
   if (![...select.options].some((option) => option.value === group)) addOption(group, group);
   select.value = group;

@@ -2,15 +2,16 @@
 import { execFile } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import path from "node:path";
-import { TERMINALS } from "../core/antigravity.js";
+import { isAntigravityCli, TERMINALS } from "../core/antigravity.js";
 import { CLAUDE_DESKTOP, isSessionId, VS_CODE } from "../core/focus.js";
 import { isClaudeInContainer, isContainerId, isContainerUser, isUsageFileInContainer } from "../core/parse-docker.js";
 import { isDevContainerAddress } from "../core/vscode-windows.js";
 
-// The only place this plugin starts other programs. It can start five, each
+// The only place this plugin starts other programs. It can start six, each
 // with a fixed shape of arguments:
 //
 //   Claude Code   agents --json                        list sessions on this Mac
+//   Antigravity   usage --json                         read the account's current plan limits
 //   ps            -axo pid=,ppid=,comm=                see which app owns a session
 //   open          -b <Claude or VS Code> [folder]      bring an app to the front
 //                 -b <Claude> claude://resume?session=<id>   have Claude show a session it runs
@@ -35,6 +36,11 @@ const DOCKER_LOCATIONS = [
   "/Applications/Docker.app/Contents/Resources/bin/docker",
 ];
 const CODE_LOCATIONS = ["/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"];
+const AGY_LOCATIONS = [
+  "/opt/homebrew/bin/agy",
+  "/usr/local/bin/agy",
+  ...(process.env.HOME ? [path.join(process.env.HOME, ".local", "bin", "agy")] : []),
+];
 
 /** Children get a minimal environment; none of these calls needs more than HOME. */
 const ENV = { HOME: process.env.HOME ?? "", PATH: "/usr/bin:/bin:/usr/sbin:/sbin" };
@@ -89,6 +95,22 @@ export function claudeAgentsJson(binary) {
     return Promise.reject(new Error("not a Claude Code executable"));
   }
   return run(binary, ["agents", "--json"], 5000, { ...ENV, [QUIET]: "1" });
+}
+
+/**
+ * Asks the Antigravity CLI for the account's current plan limits. The
+ * arguments are fixed to `usage --json`, so nothing is sent to a session.
+ *
+ * @param {string} [binary] an Antigravity CLI executable; if omitted, the first installed copy on the fixed list
+ * @returns {Promise<string>}
+ */
+export function antigravityUsageJson(binary) {
+  const file = binary ?? firstExecutable(AGY_LOCATIONS);
+  if (file === undefined) return Promise.reject(new Error("agy is not installed"));
+  if (!path.isAbsolute(file) || !isAntigravityCli(file)) {
+    return Promise.reject(new Error("not an Antigravity CLI executable"));
+  }
+  return run(file, ["usage", "--json"], 10_000);
 }
 
 /**

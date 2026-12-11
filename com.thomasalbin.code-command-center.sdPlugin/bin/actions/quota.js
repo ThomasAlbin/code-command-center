@@ -1,8 +1,8 @@
 // @ts-check
 import streamDeck, { SingletonAction } from "@elgato/streamdeck";
-import { groupLabel, groupOf, groupsIn } from "../core/antigravity.js";
+import { groupLabel, groupOf, groupsIn, resolveGroup } from "../core/antigravity.js";
 import { genZOf, placeOf, shimmerPhase } from "../core/gen-z.js";
-import { renderQuotaKey, svgToDataUri } from "../core/render.js";
+import { nextGlintDelay, renderQuotaKey, svgToDataUri } from "../core/render.js";
 import { describeLimit } from "../core/usage.js";
 
 /** @typedef {import("../app/usage-monitor.js").UsageMonitor} UsageMonitor */
@@ -11,8 +11,8 @@ import { describeLimit } from "../core/usage.js";
 const RESET_SHOWN_MS = 3000;
 /** In Gen-Z mode: one sway of the grass on a key whose limit is full. */
 const GRASS_MS = 2_400;
-/** How often a key is redrawn while it moves. */
-const FRAME_MS = 100;
+/** Pressing a grouped quota key refreshes on demand when the last reading is older than this. */
+const PRESS_REFRESH_AGE_MS = 30_000;
 
 /**
  * @typedef {object} QuotaKey
@@ -95,7 +95,9 @@ export class QuotaAction extends SingletonAction {
    * @param {unknown} settings
    */
   globalSettingsChanged(settings) {
-    this.#genZ = genZOf(settings);
+    const genZ = genZOf(settings);
+    if (genZ === this.#genZ) return;
+    this.#genZ = genZ;
     this.#draw();
   }
 
@@ -107,6 +109,9 @@ export class QuotaAction extends SingletonAction {
   onKeyDown(ev) {
     const key = this.#keys.get(ev.action.id);
     if (key === undefined) return;
+    if (this.#grouped && this.#usage.newestAgeMs() >= PRESS_REFRESH_AGE_MS) {
+      void this.#usage.fetchElsewhere({ force: true });
+    }
     clearTimeout(key.reset);
     key.reset = setTimeout(() => {
       key.reset = undefined;
@@ -147,7 +152,7 @@ export class QuotaAction extends SingletonAction {
 
   /**
    * @param {string} id
-   * @returns {{ groups: Array<{ id: string, label: string }>, group: string }}
+   * @returns {{ groups: Array<{ id: string, label: string, reported: boolean }>, group: string }}
    */
   #choices(id) {
     const group = this.#keys.get(id)?.group ?? groupOf(undefined);
@@ -166,14 +171,22 @@ export class QuotaAction extends SingletonAction {
     const now = Date.now();
     const grass = this.#genZ ? (now % GRASS_MS) / GRASS_MS : undefined;
     const shine = this.#genZ ? shimmerPhase(now) : undefined;
-    let moving = false;
+    const beat = 100 - (now % 100) + 10;
+    let nextFrameMs = Infinity;
+    const kinds = this.#grouped ? this.#usage.kinds() : undefined;
     for (const key of this.#keys.values()) {
-      const kind = key.group === undefined ? this.#window : `${this.#window}:${key.group}`;
+      const group = key.group === undefined ? undefined : resolveGroup(kinds ?? [], this.#window, key.group);
+      const kind = group === undefined ? this.#window : `${this.#window}:${group}`;
       const view = describeLimit(this.#title, this.#usage.view(kind), this.#usage.pace(kind), { reset: key.reset !== undefined, grass });
       // An empty bar has nothing for the glint to light up.
       const shining = shine !== undefined && view.grass === undefined && (view.percent ?? 0) > 0;
-      if (view.grass !== undefined || shining) moving = true;
-      const tag = key.group === undefined ? this.#tag : groupLabel(key.group);
+      if (view.grass !== undefined) {
+        nextFrameMs = Math.min(nextFrameMs, beat);
+      } else if (shining) {
+        // Sleep while the glint is on other keys; wake at 10 fps only while it crosses this key.
+        nextFrameMs = Math.min(nextFrameMs, nextGlintDelay(now, 100, key.place));
+      }
+      const tag = group === undefined ? this.#tag : groupLabel(group);
       const svg = renderQuotaKey({ ...view, ...(tag === undefined ? {} : { tag }), ...(shining ? { shine, place: key.place } : {}) });
       if (key.image === svg) continue;
       key.image = svg;
@@ -182,9 +195,9 @@ export class QuotaAction extends SingletonAction {
       });
     }
     clearTimeout(this.#frame);
-    if (!moving) return;
+    if (!Number.isFinite(nextFrameMs)) return;
     // On the same beat as the session keys, so neighbours show the same moment of the shimmer.
-    this.#frame = setTimeout(() => this.#draw(), FRAME_MS - (now % FRAME_MS) + 10);
+    this.#frame = setTimeout(() => this.#draw(), nextFrameMs);
     this.#frame.unref(); // the link to Stream Deck keeps the process alive, not this
   }
 }

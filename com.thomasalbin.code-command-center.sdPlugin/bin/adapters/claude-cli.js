@@ -70,7 +70,7 @@ export class ClaudeCli {
   #now;
   /** @type {Binary | undefined} */
   #binary;
-  #chosenAt = 0;
+  #chosenAt = -Infinity;
   #installed = true;
 
   /**
@@ -98,10 +98,14 @@ export class ClaudeCli {
    * @returns {Promise<SessionInfo[] | null>} `null` when Claude Code is here but no copy of it could list sessions
    */
   async listSessions() {
-    if (this.#binary !== undefined && this.#now() - this.#chosenAt < RECHOOSE_MS) {
+    const now = this.#now();
+    if (this.#binary !== undefined && now - this.#chosenAt < RECHOOSE_MS) {
       const sessions = await query(this.#binary);
       if (sessions !== null) return sessions;
       // Moved by an update, or broken: choose again.
+    } else if (!this.#installed && now - this.#chosenAt < RECHOOSE_MS) {
+      // Nothing was installed a moment ago: skip rescanning the filesystem on every poll.
+      return [];
     }
     const binaries = findBinaries(this.#home);
     this.#installed = binaries.length > 0;
@@ -109,6 +113,7 @@ export class ClaudeCli {
       // No Claude Code on this Mac means no sessions on it, which is not a
       // fault: someone who works in Dev Containers only has none here.
       this.#binary = undefined;
+      this.#chosenAt = now;
       return [];
     }
     const running = new Set([...(await this.#readProcessTable()).values()].map((entry) => entry.comm));
@@ -116,7 +121,7 @@ export class ClaudeCli {
       const sessions = await query(binary);
       if (sessions !== null) {
         this.#binary = binary;
-        this.#chosenAt = this.#now();
+        this.#chosenAt = now;
         return sessions;
       }
     }

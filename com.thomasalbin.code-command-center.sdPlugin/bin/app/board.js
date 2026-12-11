@@ -6,7 +6,7 @@ import { projectOf } from "../core/parse-agents.js";
 import { listProjects, nextPin, pinOf } from "../core/pins.js";
 import { renderEmptyKey, renderPinnedEmptyKey, renderSessionKey, svgToDataUri } from "../core/render.js";
 import { assignSlots } from "../core/slots.js";
-import { displayState, elapsed, overdue, priority } from "../core/state.js";
+import { displayState, DONE_TTL_MS, elapsed, NUDGE_AFTER_MS, overdue, priority } from "../core/state.js";
 
 /** @typedef {import("../core/focus.js").FocusTarget} FocusTarget */
 /** @typedef {import("../core/pins.js").Project} Project */
@@ -29,6 +29,7 @@ import { displayState, elapsed, overdue, priority } from "../core/state.js";
  * @property {Group} group
  * @property {Key} key
  * @property {string} slot where the key sits; stays the same when the page is left and shown again
+ * @property {import("../core/render.js").DeckPlace} [place] where the key sits on its deck, cached at appear time
  * @property {string} [pin] project the user reserved this key for; without one the key is automatic
  * @property {string} [session] the session the key shows now
  * @property {string} [image] what the key shows now
@@ -58,10 +59,8 @@ const GROUPS = ["desktop", "vscode", "antigravity"];
 const CAPTIONS = { desktop: "Claude", vscode: "VS Code", antigravity: "Antigravity" };
 /** Groups whose sessions on this Mac come from Claude Code's listing, and so are only known while that works. */
 const LISTED_BY_CLAUDE = new Set(["desktop", "vscode"]);
-/** Keys are also redrawn on a timer, so "done" can fade without any event. */
-const REDRAW_MS = 60_000;
-/** More often while a key shows how long its session has been at it, so the minutes do not lag. */
-const CLOCK_MS = 5_000;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 /** How long each half of the pulse of a key that has waited too long lasts. */
 const PULSE_MS = 1_000;
 /**
@@ -111,7 +110,7 @@ export class Board {
     const { coordinates } = key;
     // A key inside a multi-action has no coordinates; its id has to do.
     const slot = coordinates === undefined ? key.id : `${key.device.id}:${coordinates.row}:${coordinates.column}`;
-    this.#keys.set(key.id, { group, key, slot, pin: pinOf(settings) });
+    this.#keys.set(key.id, { group, key, slot, place: placeOf(coordinates, key.device.size), pin: pinOf(settings) });
     this.#watch();
     clearTimeout(this.#settle);
     this.#settle = setTimeout(() => this.render(), SETTLE_MS);
@@ -196,7 +195,7 @@ export class Board {
     this.#settle = undefined;
     const now = this.#deps.now();
     const { sessions, healthy } = this.#deps.monitor;
-    let redrawIn = REDRAW_MS;
+    let nextDelay = Infinity;
 
     for (const group of GROUPS) {
       const placed = [...this.#keys.values()].filter((entry) => entry.group === group).sort(readingOrder);
@@ -244,19 +243,15 @@ export class Board {
         const current = assigned !== undefined && (listed || assigned.session.info.container !== undefined);
         const shown = current ? assigned : undefined;
         if (shown !== undefined) {
-          const { memo } = shown.session;
-          if (this.#genZ && (SHIMMERING.has(shown.state) || burstOf(shown, now) !== undefined)) redrawIn = Math.min(redrawIn, FRAME_MS);
-          if (overdue(memo, now)) redrawIn = Math.min(redrawIn, PULSE_MS);
-          else if (elapsed(memo, now) !== undefined) redrawIn = Math.min(redrawIn, CLOCK_MS);
+          nextDelay = Math.min(nextDelay, nextRedrawMs(shown, now, this.#genZ));
         }
         this.#show(entry, image(entry, listed, shown, entry === last ? overflow : 0, now, this.#genZ, this.#deps.logos));
       }
     }
 
     clearTimeout(this.#redraw);
-    if (this.#keys.size === 0) return;
-    // Aimed just past the next multiple of the interval, so no half of a pulse is skipped.
-    this.#redraw = setTimeout(() => this.render(), redrawIn - (now % redrawIn) + 10);
+    if (this.#keys.size === 0 || !Number.isFinite(nextDelay)) return;
+    this.#redraw = setTimeout(() => this.render(), nextDelay);
     this.#redraw.unref();
   }
 
@@ -319,7 +314,7 @@ function image(placed, healthy, shown, overflow, now, genZ, logos) {
         urgent,
         lit: urgent && Math.floor(now / PULSE_MS) % 2 === 1,
         holo: genZ && SHIMMERING.has(shown.state) ? shimmerPhase(now) : undefined,
-        place: placeOf(placed.key.coordinates, placed.key.device.size),
+        place: placed.place,
         burst: genZ ? burstOf(shown, now) : undefined,
       },
       logos,
@@ -343,6 +338,39 @@ function burstOf({ session, state }, now) {
   const since = session.memo.doneSince;
   if (state !== "done" || since === undefined || now < since || now - since >= BURST_MS) return undefined;
   return (now - since) / BURST_MS;
+}
+
+/**
+ * Exact milliseconds until this key's rendered image can next change by time
+ * alone, or `Infinity` when nothing on it depends on the clock.
+ *
+ * @param {Shown} shown
+ * @param {number} now
+ * @param {boolean} genZ
+ * @returns {number}
+ */
+function nextRedrawMs(shown, now, genZ) {
+  const { memo } = shown.session;
+  if (genZ && (SHIMMERING.has(shown.state) || burstOf(shown, now) !== undefined)) {
+    return FRAME_MS - (now % FRAME_MS) + 10;
+  }
+  if (overdue(memo, now)) {
+    return PULSE_MS - (now % PULSE_MS) + 10;
+  }
+  let delay = Infinity;
+  const since = elapsed(memo, now);
+  if (since !== undefined) {
+    // Elapsed displays whole minutes under 10h, then whole hours.
+    const step = since >= 10 * HOUR_MS ? HOUR_MS : MINUTE_MS;
+    delay = Math.min(delay, step - (since % step) + 10);
+    if (memo.base === "waiting" && memo.seen !== true && memo.waitingSince !== undefined) {
+      delay = Math.min(delay, Math.max(10, NUDGE_AFTER_MS - (now - memo.waitingSince) + 10));
+    }
+  }
+  if (shown.state === "done" && memo.doneSince !== undefined) {
+    delay = Math.min(delay, Math.max(10, DONE_TTL_MS - (now - memo.doneSince) + 10));
+  }
+  return delay;
 }
 
 /**

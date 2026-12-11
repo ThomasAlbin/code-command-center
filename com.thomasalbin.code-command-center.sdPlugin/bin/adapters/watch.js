@@ -26,6 +26,7 @@ export function watchDirectory(directory, pattern, onChange) {
     if (closed) return;
     clearTimeout(retry);
     retry = setTimeout(arm, RETRY_MS);
+    retry.unref();
   };
 
   const arm = () => {

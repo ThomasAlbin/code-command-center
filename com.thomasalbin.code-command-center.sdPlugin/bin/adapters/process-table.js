@@ -4,15 +4,31 @@ import { processTable } from "./exec.js";
 
 /** @typedef {import("../core/parse-ps.js").ProcessEntry} ProcessEntry */
 
+/** Concurrent or back-to-back callers within this window share one `ps` call. */
+const CACHE_MS = 500;
+
+/** @type {Promise<Map<number, ProcessEntry>> | undefined} */
+let inFlight;
+/** @type {{ at: number, table: Map<number, ProcessEntry> } | undefined} */
+let cached;
+
 /**
  * @returns {Promise<Map<number, ProcessEntry>>} empty when `ps` fails
  */
 export async function readProcessTable() {
-  try {
-    return parsePs(await processTable());
-  } catch {
-    return new Map();
-  }
+  const now = Date.now();
+  if (cached !== undefined && now - cached.at < CACHE_MS) return cached.table;
+  inFlight ??= processTable()
+    .then((stdout) => {
+      const table = parsePs(stdout);
+      if (table.size > 0) cached = { at: Date.now(), table };
+      return table;
+    })
+    .catch(() => new Map())
+    .finally(() => {
+      inFlight = undefined;
+    });
+  return inFlight;
 }
 
 /**
